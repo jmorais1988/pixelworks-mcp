@@ -1,30 +1,33 @@
 # pixelworks — MCP server for pixel-art toolchains
 
 A single [Model Context Protocol](https://modelcontextprotocol.io/) server
-(stdio transport) that consolidates three creative subsystems into one tool
+(stdio transport) that consolidates four creative subsystems into one tool
 surface, so an LLM client can drive an entire pixel-art workflow:
 
 | Family | Count | Backing subsystem |
 | --- | --- | --- |
-| `rd_*` | 31 | **Retro Diffusion** — mostly the **locally run Stable Diffusion finetuned model** shipped inside the Retro Diffusion *Aseprite extension* (v15.0.0, WebSocket JSON on `ws://127.0.0.1:8765`); the **online** version (retrodiffusion.ai cloud API) is also supported through the four `rd_api_*` tools |
+| `rds_*` | 22 | **Retro Diffusion Studio 2.0** (`RetroDiffusionNative` / `rd-engine`, dynamic-port WebSocket JSON + `RDIM` binary RGBA frames discovered from `rd_native_runtime.json`) — local RD Native generation/edit/inpaint/pixelate, RD Flow 64, BiRefNet background removal, Pixel Fixer, Rust palettizer/color transfer/K-Centroid/Clean Rotate, local Qwen3-VL prompt expand & auto-settings, and Cloud API v2 (with free cost quotes) |
+| `rd_*` | 31 | **Retro Diffusion v15.0.0 (legacy)** — the **locally run Stable Diffusion finetuned model** shipped inside the legacy Retro Diffusion *Aseprite extension* (v15.0.0, WebSocket JSON on `ws://127.0.0.1:8765`), plus the four cloud `rd_api_*` tools |
 | `ase_*` | 95 | **Aseprite** workbench driven through the headless CLI — pixel read/write, shapes, dithering, flood fill, selection + clipboard, outline/shading, palettes + retro presets/ramps/quantization, frames/layers/tags, layer management & blend modes, cel tweening/oscillation, slices (9-patch), tilemaps, onion-skin/frame-diff/color-stats analysis, transforms, color modes, sprite-sheet/per-layer/per-tag export, raw-Lua escape hatch |
 | `krita_*` | 39 | **Krita** over its MCP plugin HTTP API — painting (canvas, brushes, strokes, shapes, colors), layer tree management, pixel PNG bridge in/out, crash-free Pillow adjustments (invert/hsv/blur/…), filter catalog, selections, canvas transforms, per-layer export, view control, and QAction/run_python escape hatches |
 | `px_*` | 4 | Capability/status probes and image-return helpers (`px_capabilities`, `px_view_image(s)`, `px_image_base64`) |
 
-169 tools total. In MCP clients they surface as `mcp__pixelworks__<tool>`
+191 tools total. In MCP clients they surface as `mcp__pixelworks__<tool>`
 (or just `<tool>`, depending on the client).
 
 Each subsystem is **independently gated**: if one is unavailable, its tools
 return `{"available": false, "subsystem": ..., "error": ..., "hint": ...}`
 instead of raising, so the rest keeps working and the caller learns what to do
-(e.g. run `rd_start_backend`). Call `px_capabilities` any time for a one-shot
-overview of what is currently up.
+(e.g. run `rds_start_backend` or `rd_start_backend`). Call `px_capabilities` any
+time for a one-shot overview of what is currently up.
 
-> Developed and tested on Windows 10/11 with Python 3.12, Aseprite 1.3.18 and
-> Retro Diffusion extension 15.0.0. macOS and Linux are **untested**: the
-> code has no Windows-only dependencies and the platform paths are handled,
-> so it is expected to work — see [macOS / Linux notes](#macos--linux-notes)
-> for what to adjust and what to watch for.
+> Developed and tested on Windows 10/11 with Python 3.12, Aseprite 1.3.18,
+> Retro Diffusion Studio 2.0 (`RetroDiffusionNative` 2.0.11 / engine
+> `2.1.0-rd-native`), and legacy Retro Diffusion extension 15.0.0. macOS and
+> Linux are **untested**: the code has no Windows-only dependencies and the
+> platform paths are handled, so it is expected to work — see
+> [macOS / Linux notes](#macos--linux-notes) for what to adjust and what to
+> watch for.
 
 ---
 
@@ -37,8 +40,14 @@ overview of what is currently up.
    executable (`Aseprite.exe` on Windows;
    `/Applications/Aseprite.app/Contents/MacOS/aseprite` on macOS; the
    `aseprite` binary from Steam or your own build on Linux).
-3. **Retro Diffusion Aseprite extension v15.0.0** — required for the local
-   `rd_*` tools. This is a paid product ([purchase on
+3. **Retro Diffusion Studio 2.0 (`RetroDiffusionNative`)** — required for the
+   `rds_*` tools. Installs the native zero-Python `rd-engine` binary under
+   `%APPDATA%\Aseprite\extensions\RetroDiffusionNative` (Windows) and stores
+   models/settings under `%APPDATA%\RetroDiffusion` (`models\native`,
+   `models\styles`, `models\rd_flow`, `models\bg`, `models\llm`). No headless
+   patch is required for Studio 2.0.
+4. **Retro Diffusion Aseprite extension v15.0.0 (legacy)** — required for the
+   local `rd_*` tools. This is a paid product ([purchase on
    itch.io](https://astropulse.itch.io/retrodiffusion/purchase)) that ships the
    locally run Stable Diffusion finetuned pixel-art model, its own backend
    (`image_server.py`) and a private venv under
@@ -47,14 +56,13 @@ overview of what is currently up.
    `%APPDATA%\Aseprite\extensions\RetroDiffusion` on Windows,
    `~/Library/Application Support/Aseprite/extensions/RetroDiffusion` on
    macOS and `~/.config/aseprite/extensions/RetroDiffusion` on Linux.
-4. *Optional* — the **online version** of Retro Diffusion
-   (retrodiffusion.ai) is supported as an alternative to the local model: a
-   **retrodiffusion.ai API key** enables the four cloud tools
-   (`rd_api_txt2img`, `rd_api_img2img`, `rd_api_txt2anim`,
-   `rd_api_img2anim`). If you already entered the key in the Retro Diffusion
-   dialog inside Aseprite, the server picks it up from there automatically
-   (see `RD_API_KEY` below).
-5. *Optional* — **Krita 5.x with the bundled bridge plugin installed**
+5. *Optional* — the **online version** of Retro Diffusion
+   (retrodiffusion.ai) is supported via `rds_cloud_*` (Cloud API v2, with
+   `check_cost=True` / `estimate_only=True` dry-run quotes) and the four legacy
+   `rd_api_*` tools. Keys resolve from the `api_key` argument → `RD_API_KEY` →
+   Studio 2.0's `settings.json` (`api_key`) / legacy v15 `settings.json`
+   (`rdapikey`).
+6. *Optional* — **Krita 5.x with the bundled bridge plugin installed**
    (`krita-plugin/` in this repo; HTTP API on `localhost:5678`), only for
    the `krita_*` tools.
 
@@ -129,7 +137,14 @@ Aseprite lives somewhere unusual:
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `ASEPRITE_EXE` | Auto-detected: first existing of the Windows uninstall registry entry, `Aseprite` on `PATH`, `Aseprite\Aseprite.exe` under *Program Files* / *Program Files (x86)* / the root of **every** fixed drive, then every Steam library listed in `libraryfolders.vdf`. macOS: `/Applications/Aseprite.app`, `~/Applications`. Linux: `/usr/bin`, `/usr/local/bin`, Flatpak, Steam | Aseprite executable used for the headless CLI. Set it explicitly to pin a specific install when several are present |
-| `RD_EXTENSION_DIR` | Windows: `%APPDATA%\Aseprite\extensions\RetroDiffusion`. macOS: `~/Library/Application Support/Aseprite/extensions/RetroDiffusion`. Linux: `~/.config/aseprite/extensions/RetroDiffusion` | Retro Diffusion extension folder (backend, venv, models, LoRAs) |
+| `RDS_EXTENSION_DIR` | Windows: `%APPDATA%\Aseprite\extensions\RetroDiffusionNative`. macOS: `~/Library/Application Support/Aseprite/extensions/RetroDiffusionNative`. Linux: `~/.config/aseprite/extensions/RetroDiffusionNative` | Retro Diffusion Studio 2.0 extension folder (`bin/.../rd-engine`) |
+| `RDS_CONFIG_DIR` | Windows: `%APPDATA%\RetroDiffusion`. macOS: `~/Library/Application Support/RetroDiffusion`. Linux: `$XDG_CONFIG_HOME/retrodiffusion` or `~/.config/retrodiffusion` | Studio 2.0 config, models and logs folder (`settings.json`, `models/`) |
+| `RDS_WS_URL` | *(empty — auto-discovered)* | Override dynamic port discovery from `RDS_RUNTIME_FILE` |
+| `RDS_RUNTIME_FILE` | `%TMP%\rd_native_runtime.json` (`TMP` → `TEMP` on Windows; `$TMPDIR/rd_native_runtime.json` elsewhere) | Live port discovery file written by `rd-engine` |
+| `RDS_ENGINE_EXE` | `<RDS_EXTENSION_DIR>/bin/<platform>/rd-engine[.exe]` | Override the Studio 2.0 `rd-engine` executable path |
+| `RDS_MODEL_DIR` | `settings.json["model_folder"]`, else `<RDS_CONFIG_DIR>/models` | Override Studio 2.0 model root directory |
+| `RDS_STYLE_DIR` | `settings.json["style_folder"]`, else `<RDS_CONFIG_DIR>/models/styles` | Override Studio 2.0 style LoRA directory |
+| `RD_EXTENSION_DIR` | Windows: `%APPDATA%\Aseprite\extensions\RetroDiffusion`. macOS: `~/Library/Application Support/Aseprite/extensions/RetroDiffusion`. Linux: `~/.config/aseprite/extensions/RetroDiffusion` | Legacy v15.0.0 Retro Diffusion extension folder (backend, venv, models, LoRAs) |
 | `RD_WS_URL` | `ws://127.0.0.1:8765` | Local RD backend WebSocket endpoint |
 | `RD_OUT_DIR` | `<package>\output\` (auto-created) | Where generated images/sprites are saved |
 | `RD_PRESET_FILE` | `<package>\presets.json` | Preset store for `rd_preset_*` |
@@ -195,7 +210,18 @@ including updates of this repo — requires a **Krita restart** to load; until
 then the v2 actions answer `{"error": "Unknown action: ..."}` while the
 original painting actions keep working.
 
-### 6. Start the RD backend (for rd_* tools)
+### 6. Start the Retro Diffusion backend(s)
+
+**Retro Diffusion Studio 2.0 (`rds_*` tools):**
+
+- open **Retro Diffusion Studio inside Aseprite** (launches `rd-engine` on a
+  dynamic localhost port and writes `rd_native_runtime.json`), or
+- call `rds_start_backend` — launches `rd-engine` headless **without Aseprite
+  open**, logging to `<RDS_CONFIG_DIR>\logs\rds-mcp-backend.log`.
+
+Check with `rds_status` (or `rds_status(include_models=true)`).
+
+**Legacy Retro Diffusion v15.0.0 (`rd_*` tools):**
 
 Either:
 
@@ -444,12 +470,13 @@ cache invalidation and Aseprite discovery) and needs no subsystem running, so
 it is the one to run first:
 
 ```bash
-.venv\Scripts\python tests\test_gates.py          # 51 checks, no Aseprite/Krita/RD required
+.venv\Scripts\python tests\test_gates.py          # headless dispatch, gating, RDIM & discovery checks
 ```
 
 The remaining batteries drive the real subsystems, so each needs its own up:
 
 ```bash
+.venv\Scripts\python tests\test_rds.py            # Retro Diffusion Studio 2.0 (live; free local + check_cost quote)
 .venv\Scripts\python tests\test_workbench.py      # Aseprite basics (canvas, draw, palette, frames, export)
 .venv\Scripts\python tests\test_v4_expansion.py   # 40-step Aseprite suite (layers, cels, slices, tilemaps, ...)
 .venv\Scripts\python tests\test_krita_v2.py       # 32-step Krita battery (Krita running with the bridge plugin)
@@ -500,11 +527,15 @@ Each prints `PASS`/`FAIL` per step and ends with `ALL GREEN` (exit 0) or a
 
 ## Troubleshooting
 
-- **`rd_*` tools return `available: false`** — the backend is not listening.
-  Open the RD dialog in Aseprite once or call `rd_start_backend`; inspect
-  `mcp-backend.log` in the extension's `stable-diffusion-aseprite` folder.
-  The handshake is version-pinned to extension **15.0.0** — other extension
-  versions will refuse the connection.
+- **`rds_*` tools return `available: false` (`subsystem: "retro_diffusion_studio"`)** —
+  `rd-engine` is not running or `rd_native_runtime.json` is missing/stale. Open
+  Retro Diffusion Studio in Aseprite or call `rds_start_backend`; inspect
+  `<RDS_CONFIG_DIR>\logs\rds-mcp-backend.log` (or `rd-engine.log`).
+- **`rd_*` tools return `available: false`** — the legacy v15.0.0 backend is
+  not listening. Open the legacy RD dialog in Aseprite once or call
+  `rd_start_backend`; inspect `mcp-backend.log` in the extension's
+  `stable-diffusion-aseprite` folder. The handshake is version-pinned to
+  extension **15.0.0** — other extension versions will refuse the connection.
 - **`ase_*` tools return `available: false`** — `ASEPRITE_EXE` is wrong or
   Aseprite is not installed.
 - **Console windows flash during batch operations** — re-run
@@ -535,7 +566,7 @@ reapply_headless_patch.py  idempotent patcher for the RD extension's console fla
 requirements.txt           pinned direct dependencies
 pyproject.toml             optional `pip install .` → `pixelworks` console command
 tests/                     headless dispatch battery (test_gates.py) + live integration
-                           suites (Aseprite workbench, v4 expansion, Krita v2)
+                           suites (Studio 2.0, Aseprite workbench, v4 expansion, Krita v2)
 examples/                  the mushroom walkthrough above: .aseprite, PNGs, .kra, pipeline.png
 DEVELOPMENT.md             protocol notes, headless behavior, known traps, libkis/Aseprite gotchas
 presets.example.json       optional seed for presets.json
@@ -550,6 +581,17 @@ LICENSE                    MIT license
 
 Runtime artifacts are created on demand: `output/` (generated files,
 override with `RD_OUT_DIR`) and `presets.json` (on first preset save).
+
+## Complementary repositories
+
+- **[agent-sprite-forge](https://github.com/0x0funky/agent-sprite-forge)** (MIT,
+  by `0x0funky`) — end-to-end 2D game-art agent skills covering master stills,
+  video-to-sprite character animation sets, top-down/side-scroll/HD-2D maps,
+  playable browser stages, multi-provider media routing, and Godot/Tiled/LDtk
+  exports. It pairs well with `pixelworks-mcp`: generate local pixel bases with
+  `rds_*` / `rd_*` to feed into `agent-sprite-forge`, or import and refine
+  `agent-sprite-forge` sheets and Aseprite JSON exports pixel-by-pixel with
+  `ase_*` and composite scenes in `krita_*`.
 
 ## Acknowledgements
 

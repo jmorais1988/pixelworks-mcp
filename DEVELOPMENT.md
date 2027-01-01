@@ -5,15 +5,52 @@ this server. User-facing setup lives in `README.md`.
 
 ## Architecture in one paragraph
 
-Everything is in `server.py`: a fastmcp 4 `FastMCP("pixelworks")` with 169
-tools in four families (`rd_*` 31, `ase_*` 95, `krita_*` 39, `px_*` 4). Each
-family talks to its subsystem through a thin transport — a persistent
-WebSocket to the Retro Diffusion backend, `Aseprite.exe --batch --script`
-spawns with JSON temp files for the workbench, and HTTP POSTs to the Krita
-bridge plugin. `_install_gates()` (bottom of the file) wraps every
-subsystem-dependent tool at import time via `await mcp.list_tools()` +
-`FunctionTool.fn` swapping, so an unavailable subsystem yields
-`{"available": false, "subsystem", "error", "hint"}` instead of an exception.
+Everything is in `server.py`: a fastmcp 4 `FastMCP("pixelworks")` with 191
+tools in five families (`rds_*` 22, `rd_*` 31, `ase_*` 95, `krita_*` 39,
+`px_*` 4). Each family talks to its subsystem through a thin transport —
+persistent WebSockets to Retro Diffusion Studio 2.0 (`rd-engine`, JSON + `RDIM`
+binary RGBA) and legacy Retro Diffusion v15.0.0 (`image_server.py`, JSON),
+`Aseprite.exe --batch --script` spawns with JSON temp files for the workbench,
+and HTTP POSTs to the Krita bridge plugin. `_install_gates()` (bottom of the
+file) wraps every subsystem-dependent tool at import time via
+`await mcp.list_tools()` + `FunctionTool.fn` swapping, so an unavailable
+subsystem yields `{"available": false, "subsystem", "error", "hint"}` instead
+of an exception.
+
+## Retro Diffusion Studio 2.0 (`rd-engine`) protocol
+
+- **Discovery:** `rd-engine` binds an ephemeral localhost port and writes
+  `{"pid", "port", "version"}` to `%TMP%\rd_native_runtime.json` (`TMP` →
+  `TEMP` on Windows; `$TMPDIR/rd_native_runtime.json` elsewhere). Override with
+  `RDS_RUNTIME_FILE` or `RDS_WS_URL`.
+- **Binary framing (`RDIM`):** images travel raw RGBA over WebSocket binary
+  frames with a 28-byte little-endian header:
+  `struct.pack("<4sBHBIIIQ", b"RDIM", kind, index, flags, job_id, w, h, seed)`
+  (`flags & 1` = `is_last`). Frame kinds: `1` preview, `2` final, `3` input,
+  `4` palette/reference-color, `5` reference, `6` mask.
+- **Multi-client coexistence:** `RDS_CONN` starts `_next_job_id` in
+  `[100_000, 900_000]` so its job IDs never collide with Aseprite Studio's Lua
+  bridge (`1, 2, ...`), and filters incoming frames/events by `job_id`.
+- **Headless launch (`rds_start_backend`):** spawns `rd-engine` directly with
+  `--runtime-file <path> --ext-dir <ext> --data-dir <ext>/data --port 0` and
+  `stdin=DEVNULL`, logging to `<RDS_CONFIG_DIR>/logs/rds-mcp-backend.log`. No
+  Aseprite process or headless Lua patch is needed for Studio 2.0.
+- **`model_dir` / `style_dir` required:** sending empty strings makes
+  `rd-engine` report `has_native_core: false`. Always resolve via
+  `_rds_model_dir()` / `_rds_style_dir()` (`RDS_MODEL_DIR` / `RDS_STYLE_DIR` →
+  Studio `settings.json` → `<RDS_CONFIG_DIR>/models[/styles]`).
+- **PII & keys:** `_rds_sanitize_hello()` strips `linked_email` from `hello`
+  payloads; `_rds_api_key()` checks explicit arg → `RD_API_KEY` → Studio 2.0
+  `settings.json["api_key"]` → legacy v15 `settings.json["rdapikey"]`.
+- **Dry-run cloud quotes:** `rds_cloud_generate(..., check_cost=True)` and
+  `rds_cloud_edit(..., estimate_only=True)` emit no `FRAME_FINAL` binary frame;
+  `_rds_save_result()` returns `{"ok": true, "message": ..., "elapsed_ms": ...}`.
+- **Gate & cache:** independent `retro_diffusion_studio` subsystem gate with
+  30s TTL `_RDS_CACHE` invalidated by `_invalidate_rds_cache()` in
+  `rds_start_backend` / `rds_stop_backend`.
+- **Non-image tools:** `_install_gates()` checks `"return_image" in params`
+  before popping `return_image`, so tools like `rds_expand_prompt` still report
+  it as an unexpected parameter.
 
 ## Retro Diffusion backend protocol (extension v15.0.0)
 
@@ -219,11 +256,14 @@ with fallback, dynamic class bases, `V2_DISPATCH` hook).
 
 `tests/` — direct-import style (no MCP client):
 
-- `test_gates.py` — 51-check **headless** battery over the tool dispatch layer
+- `test_gates.py` — **headless** battery over the tool dispatch layer
   (argument binding, aliases, sprite pre-checks, gate coverage, availability
-  cache invalidation, Aseprite discovery). Needs no Aseprite, Krita or RD backend, so it runs in CI and on
-  any dev box. Set `PIXELWORKS_EXPECT_ASEPRITE=1` to additionally assert that
-  discovery resolves to a real executable.
+  cache invalidation, Aseprite discovery, `RDIM` framing, runtime discovery and
+  PII redaction). Needs no Aseprite, Krita or RD backend, so it runs in CI and
+  on any dev box. Set `PIXELWORKS_EXPECT_ASEPRITE=1` to additionally assert
+  that discovery resolves to a real executable.
+- `test_rds.py` — Retro Diffusion Studio 2.0 smoke suite (live `rd-engine`;
+  free local tools + `check_cost=True` dry-run quote).
 - `test_workbench.py` — Aseprite basics (live).
 - `test_v4_expansion.py` — 40-step suite over the ported aseprite-mcp tools (live).
 - `test_krita_v2.py` — 32-step battery against a running Krita (live).

@@ -84,6 +84,20 @@ check("rd: unknown kwarg -> structured error", ok, detail)
 check("rd: argument check precedes the backend probe",
       isinstance(r, dict) and r.get("ok") is False and "available" not in r, repr(r)[:200])
 
+try:
+    r = call("rds_generate", nonsense_param=1)
+    ok = structured_error(r)
+    detail = repr(r)[:200]
+except TypeError as exc:
+    ok, detail = False, f"raised TypeError: {exc}"
+check("rds: unknown kwarg -> structured error", ok, detail)
+check("rds: argument check precedes the backend probe",
+      isinstance(r, dict) and r.get("ok") is False and "available" not in r, repr(r)[:200])
+
+r = call("rds_expand_prompt", prompt="sword", return_image=True)
+check("rds: non-image tool rejects return_image",
+      structured_error(r) and "return_image" in (r.get("unexpected_params") or []), repr(r)[:200])
+
 
 # ---------------------------------------------------------------------------
 section("2. binding errors are detected WITHOUT masking real bugs")
@@ -262,6 +276,15 @@ check("krita gate covers every krita tool except status",
       {n for n in TOOLS if n.startswith("krita_")} - S._KRITA_GATED == {"krita_status"},
       str({n for n in TOOLS if n.startswith("krita_")} - S._KRITA_GATED))
 
+rds_tools = {n for n in TOOLS if n.startswith("rds_")}
+rd_legacy_tools = {n for n in TOOLS if n.startswith("rd_") and not n.startswith("rds_")}
+check("rds tool count is 22", len(rds_tools) == 22, f"got {len(rds_tools)}: {sorted(rds_tools)}")
+check("rds gate covers every rds tool except lifecycle/status",
+      rds_tools - S._RDS_GATED == {"rds_status", "rds_start_backend", "rds_stop_backend"},
+      str(rds_tools - S._RDS_GATED))
+check("legacy rd tool count stays 31", len(rd_legacy_tools) == 31, f"got {len(rd_legacy_tools)}")
+check("legacy _RD_GATED stays 21 tools", len(S._RD_GATED) == 21, f"got {len(S._RD_GATED)}")
+
 
 # ---------------------------------------------------------------------------
 section("6. Aseprite discovery finds real-world installs")
@@ -355,6 +378,22 @@ finally:
     S._ASE_CACHE.clear()
     S._ASE_CACHE.update(_saved)
 
+_saved_rds = S._RDS_CACHE.copy()
+_saved_rd = S._RD_CACHE.copy()
+_rds_url, _ = S._rds_discover_url()
+S._RDS_CACHE.update(ts=9e18, ok=False, detail="forced: not running", url=(_rds_url or ""))
+try:
+    r = call("rds_generate", prompt="health potion")
+    check("absent rds subsystem -> available:false payload",
+          isinstance(r, dict) and r.get("available") is False, repr(r)[:200])
+    check("absent rds payload names retro_diffusion_studio",
+          isinstance(r, dict) and r.get("subsystem") == "retro_diffusion_studio", repr(r)[:200])
+    check("absent rds leaves legacy _RD_CACHE untouched",
+          S._RD_CACHE == _saved_rd, repr(S._RD_CACHE))
+finally:
+    S._RDS_CACHE.clear()
+    S._RDS_CACHE.update(_saved_rds)
+
 
 # ---------------------------------------------------------------------------
 section("8. lifecycle tools invalidate the availability cache")
@@ -380,6 +419,63 @@ for tool_name in ("rd_start_backend", "rd_stop_backend"):
     src = inspect.getsource(fn) if fn else ""
     check(f"{tool_name} invalidates the rd cache", "_invalidate_rd_cache" in src,
           f"{tool_name} leaves a stale reading for up to 30s")
+
+check("rds cache invalidator exists", hasattr(S, "_invalidate_rds_cache"),
+      "expected S._invalidate_rds_cache()")
+if hasattr(S, "_invalidate_rds_cache"):
+    S._RDS_CACHE.update(ts=time.time(), ok=True, detail="stale: studio was up", url="ws://127.0.0.1:53200")
+    S._invalidate_rds_cache()
+    check("rds invalidation forces a fresh probe", S._RDS_CACHE.get("ok") is None,
+          repr(dict(S._RDS_CACHE))[:200])
+for tool_name in ("rds_start_backend", "rds_stop_backend"):
+    fn = getattr(S, tool_name, None)
+    src = inspect.getsource(fn) if fn else ""
+    check(f"{tool_name} invalidates the rds cache", "_invalidate_rds_cache" in src,
+          f"{tool_name} leaves a stale reading for up to 30s")
+
+
+# ---------------------------------------------------------------------------
+section("9. Studio 2.0 RDIM framing, runtime discovery & PII redaction")
+# ---------------------------------------------------------------------------
+import tempfile
+from PIL import Image as _PILImage
+
+im = _PILImage.new("RGBA", (4, 3), (0, 0, 0, 0))
+im.putpixel((0, 0), (12, 34, 56, 255))
+im.putpixel((3, 2), (200, 100, 50, 128))
+packed = S._rdim_pack(S.RDS_FRAME_INPUT, 123456, 2, True, 987654321, im)
+check("rdim: 28-byte header + 4*3*4 RGBA payload", len(packed) == 28 + 4 * 3 * 4, f"len={len(packed)}")
+unpacked = S._rdim_unpack(packed)
+check("rdim: unpack metadata round-trips",
+      unpacked is not None
+      and unpacked["kind"] == S.RDS_FRAME_INPUT
+      and unpacked["job_id"] == 123456
+      and unpacked["index"] == 2
+      and unpacked["is_last"] is True
+      and unpacked["seed"] == 987654321
+      and unpacked["width"] == 4
+      and unpacked["height"] == 3,
+      repr(unpacked)[:200])
+check("rdim: RGBA pixels round-trip exactly",
+      unpacked is not None
+      and unpacked["image"].getpixel((0, 0)) == (12, 34, 56, 255)
+      and unpacked["image"].getpixel((3, 2)) == (200, 100, 50, 128),
+      repr(unpacked))
+check("rdim: malformed bytes return None", S._rdim_unpack(b"NOPE" + b"\x00" * 30) is None)
+check("rdim: truncated bytes return None", S._rdim_unpack(packed[:-1]) is None)
+
+with tempfile.TemporaryDirectory() as td:
+    rf = Path(td) / "rd_native_runtime.json"
+    rf.write_text(json.dumps({"pid": 42, "port": 54321, "version": "2.1.0-rd-native"}), encoding="utf-8")
+    url, rt = S._rds_discover_url(runtime_file=rf, ws_url_override="")
+    check("rds discover: reads port from runtime file", url == "ws://127.0.0.1:54321" and rt.get("pid") == 42, repr((url, rt)))
+    url_ov, rt_ov = S._rds_discover_url(runtime_file=rf, ws_url_override="ws://127.0.0.1:9999")
+    check("rds discover: explicit URL overrides runtime file", url_ov == "ws://127.0.0.1:9999" and rt_ov is None, repr((url_ov, rt_ov)))
+    missing_url, _ = S._rds_discover_url(runtime_file=Path(td) / "missing.json", ws_url_override="")
+    check("rds discover: missing file returns None", missing_url is None, repr(missing_url))
+
+san = S._rds_sanitize_hello({"event": "hello", "gpu_name": "RTX 4090", "linked_email": "secret@example.com"})
+check("rds sanitize: strips linked_email", "linked_email" not in san and san.get("gpu_name") == "RTX 4090", repr(san))
 
 
 print(f"\n{PASSED} passed, {len(FAILED)} failed")

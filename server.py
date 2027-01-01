@@ -1,14 +1,16 @@
 #!/usr/bin/env python
-"""pixelworks - MCP server for pixel-art toolchains: a full-coverage bridge to
-the Retro Diffusion local backend (the one inside the Retro Diffusion Aseprite
-extension), the Aseprite headless-CLI workbench (ase_*) and the Krita bridge
-plugin (krita_*). This header lists the Retro Diffusion coverage; see README.md
-for the complete tool families.
+"""pixelworks - MCP server for pixel-art toolchains: bridges to Retro Diffusion
+Studio 2.0 (rd-engine native binary, rds_*), legacy Retro Diffusion v15.0.0
+(local Python/SD backend, rd_*), the Aseprite headless-CLI workbench (ase_*)
+and the Krita bridge plugin (krita_*). See README.md for all tool families.
 
-Speaks the extension v15.0.0 WebSocket JSON protocol on ws://127.0.0.1:8765
-(handshake version-pinned; one persistent socket per server process).
+Retro Diffusion Studio 2.0 (rds_*, 22 tools) speaks the rd-engine dynamic-port
+WebSocket JSON + RDIM binary RGBA protocol (discovered via
+rd_native_runtime.json), with its own independent retro_diffusion_studio gate.
+Legacy Retro Diffusion v15.0.0 (rd_*, 31 tools) remains 100% intact on
+ws://127.0.0.1:8765 (handshake version-pinned; one persistent socket).
 
-Feature coverage (UI parity, Aseprite-native items delegated to Aseprite MCP):
+Feature coverage (legacy v15.0.0 rd_*; Studio 2.0 adds rds_* below):
   Text to Image ............ rd_generate          (presets, sliders, modifiers,
                                                    tiling, palette-post, preview,
                                                    grid/frames output)
@@ -55,6 +57,7 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -254,6 +257,74 @@ OUT_DIR = Path(os.environ.get("RD_OUT_DIR", str(Path(__file__).parent / "output"
 PRESET_FILE = Path(os.environ.get("RD_PRESET_FILE", str(Path(__file__).parent / "presets.json")))
 GEN_TIMEOUT = float(os.environ.get("RD_GEN_TIMEOUT", "900"))
 
+# ---------------------------------------------------------------------------
+# Retro Diffusion Studio 2.0 (RetroDiffusionNative / rd-engine) configuration
+# ---------------------------------------------------------------------------
+def _default_rds_ext_dir() -> Path:
+    """Where Aseprite installs Retro Diffusion Studio 2.0 (RetroDiffusionNative)."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+        return base / "Aseprite" / "extensions" / "RetroDiffusionNative"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "Aseprite" / "extensions" / "RetroDiffusionNative"
+    return Path.home() / ".config" / "aseprite" / "extensions" / "RetroDiffusionNative"
+
+
+def _default_rds_config_dir() -> Path:
+    """Where Retro Diffusion Studio 2.0 stores settings, models, and logs."""
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+        return base / "RetroDiffusion"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "RetroDiffusion"
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "retrodiffusion"
+    return Path.home() / ".config" / "retrodiffusion"
+
+
+def _default_rds_runtime_file() -> Path:
+    """Runtime discovery JSON written by rd-engine (matches bridge.lua TMP/TEMP order)."""
+    if sys.platform == "win32":
+        tmp = os.environ.get("TMP") or os.environ.get("TEMP") or tempfile.gettempdir()
+        return Path(tmp) / "rd_native_runtime.json"
+    return Path(os.environ.get("TMPDIR") or "/tmp") / "rd_native_runtime.json"
+
+
+def _rds_engine_exe(ext_dir: Path) -> Path:
+    if sys.platform == "win32":
+        return ext_dir / "bin" / "win-x64" / "rd-engine.exe"
+    if sys.platform == "darwin":
+        return ext_dir / "bin" / "mac-universal" / "rd-engine"
+    return ext_dir / "bin" / "linux-x64" / "rd-engine"
+
+
+RDS_EXT_DIR = Path(os.environ.get("RDS_EXTENSION_DIR") or _default_rds_ext_dir())
+RDS_CONFIG_DIR = Path(os.environ.get("RDS_CONFIG_DIR") or _default_rds_config_dir())
+RDS_WS_URL = os.environ.get("RDS_WS_URL", "")
+RDS_RUNTIME_FILE = Path(os.environ.get("RDS_RUNTIME_FILE") or _default_rds_runtime_file())
+RDS_ENGINE_EXE = Path(os.environ.get("RDS_ENGINE_EXE") or _rds_engine_exe(RDS_EXT_DIR))
+RDS_MODEL_DIR_ENV = os.environ.get("RDS_MODEL_DIR", "")
+RDS_STYLE_DIR_ENV = os.environ.get("RDS_STYLE_DIR", "")
+
+RDS_FRAME_PREVIEW = 1
+RDS_FRAME_FINAL = 2
+RDS_FRAME_INPUT = 3
+RDS_FRAME_PALETTE = 4
+RDS_FRAME_REF = 5
+RDS_FRAME_MASK = 6
+
+RDS_NATIVE_STYLES = (
+    "default", "painterly", "simple", "fantasy", "horror",
+    "isometric", "top_down", "platformer", "pixelate",
+)
+RDS_EDIT_MODES = ("inpaint", "ref_edit", "sketch", "seam_tile")
+RDS_CACHE_MODES = ("exact", "fast", "turbo")
+RDS_DEVICES = ("auto", "gpu", "cpu")
+RDS_DOWNSCALE_MODES = ("pixfix", "kcentroid")
+RDS_PIXFIX_MODES = ("standard", "neural")
+RDS_DITHER_MODES = ("none", "floyd", "bayer4")
+
 DIM_PRESETS = {
     "16x16": (16, 16),
     "32x32": (32, 32),
@@ -374,6 +445,58 @@ def _palette_block(palette_files: Optional[List[str]], palette_url: Optional[str
     return "None", "None", []
 
 
+def _rds_settings() -> Dict[str, Any]:
+    """Safely load Studio 2.0 settings.json (returns {} if absent or unreadable)."""
+    try:
+        data = json.loads((RDS_CONFIG_DIR / "settings.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _rds_model_dir(override: Optional[str] = None) -> str:
+    """Resolve non-empty model_dir (rd-engine reports models missing if blank)."""
+    if override:
+        return str(override)
+    if RDS_MODEL_DIR_ENV:
+        return str(RDS_MODEL_DIR_ENV)
+    folder = _rds_settings().get("model_folder")
+    if isinstance(folder, str) and folder.strip():
+        return folder.strip()
+    return str(RDS_CONFIG_DIR / "models")
+
+
+def _rds_style_dir(override: Optional[str] = None) -> str:
+    """Resolve non-empty style_dir (rd-engine reports styles missing if blank)."""
+    if override:
+        return str(override)
+    if RDS_STYLE_DIR_ENV:
+        return str(RDS_STYLE_DIR_ENV)
+    folder = _rds_settings().get("style_folder")
+    if isinstance(folder, str) and folder.strip():
+        return folder.strip()
+    return str(RDS_CONFIG_DIR / "models" / "styles")
+
+
+def _rds_api_key(explicit: Optional[str], allow_empty: bool = False) -> str:
+    """Resolve Cloud API key: explicit -> RD_API_KEY -> Studio 2.0 -> legacy v15."""
+    key = explicit or os.environ.get("RD_API_KEY", "")
+    if not key:
+        val = _rds_settings().get("api_key", "")
+        key = val if isinstance(val, str) else ""
+    if not key:
+        try:
+            key = json.loads((EXT_DIR / "data" / "settings.json").read_text(encoding="utf-8")).get("rdapikey", "")
+        except Exception:
+            key = ""
+    if not key and not allow_empty:
+        raise RuntimeError(
+            "no Retro Diffusion API key: pass api_key, set RD_API_KEY, or link an account / "
+            "enter it in Retro Diffusion Studio 2.0 or the legacy v15 Aseprite dialog"
+        )
+    return key
+
+
 def _api_key(explicit: Optional[str]) -> str:
     key = explicit or os.environ.get("RD_API_KEY", "")
     if not key:
@@ -382,9 +505,12 @@ def _api_key(explicit: Optional[str]) -> str:
         except Exception:
             key = ""
     if not key:
+        val = _rds_settings().get("api_key", "")
+        key = val if isinstance(val, str) else ""
+    if not key:
         raise RuntimeError(
             "no Retro Diffusion API key: pass api_key, set RD_API_KEY, or enter it in the "
-            "Aseprite Retro Diffusion dialog (settings rdapikey)"
+            "Aseprite Retro Diffusion dialog (settings rdapikey) or Studio 2.0 settings"
         )
     return key
 
@@ -1693,6 +1819,1258 @@ def rd_quantize(image_path: str, colors: int = 16, out_path: Optional[str] = Non
     pal = q.getpalette() or []
     hexes = ["#%02x%02x%02x" % tuple(pal[i * 3 : i * 3 + 3]) for i in range(min(int(colors), len(pal) // 3))]
     return {"path": str(dst), "colors": hexes}
+
+
+# ---------------------------------------------------------------------------
+# Retro Diffusion Studio 2.0 (rd-engine) RDIM framing, WS client & rds_* tools
+# ---------------------------------------------------------------------------
+_RDIM_FMT = "<4sBHBIIIQ"
+_RDIM_SIZE = struct.calcsize(_RDIM_FMT)  # 28 bytes
+
+
+def _rdim_pack(kind: int, job_id: int, index: int, is_last: bool, seed: int, pil: Image.Image) -> bytes:
+    """Pack a Pillow image into an RDIM binary WebSocket frame (raw RGBA, zero base64)."""
+    rgba = pil.convert("RGBA")
+    flags = 1 if is_last else 0
+    hdr = struct.pack(
+        _RDIM_FMT,
+        b"RDIM",
+        int(kind),
+        int(index),
+        flags,
+        int(job_id),
+        rgba.width,
+        rgba.height,
+        max(0, int(seed)),
+    )
+    return hdr + rgba.tobytes()
+
+
+def _rdim_pack_file(
+    kind: int,
+    job_id: int,
+    index: int,
+    is_last: bool,
+    seed: int,
+    path: str,
+    max_side: Optional[int] = None,
+) -> bytes:
+    pil = Image.open(path).convert("RGBA")
+    if max_side and max(pil.size) > max_side:
+        scale = max_side / max(pil.size)
+        pil = pil.resize(
+            (max(1, round(pil.width * scale)), max(1, round(pil.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    return _rdim_pack(kind, job_id, index, is_last, seed, pil)
+
+
+def _rdim_unpack(data: bytes) -> Optional[Dict[str, Any]]:
+    """Unpack an RDIM binary WebSocket frame into metadata + RGBA Pillow image."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < _RDIM_SIZE or data[:4] != b"RDIM":
+        return None
+    magic, kind, index, flags, job_id, width, height, seed = struct.unpack(_RDIM_FMT, data[:_RDIM_SIZE])
+    if magic != b"RDIM" or width <= 0 or height <= 0:
+        return None
+    pixels = bytes(data[_RDIM_SIZE:])
+    if len(pixels) != width * height * 4:
+        return None
+    return {
+        "kind": int(kind),
+        "index": int(index),
+        "is_last": bool(flags & 1),
+        "job_id": int(job_id),
+        "width": int(width),
+        "height": int(height),
+        "seed": int(seed),
+        "image": Image.frombytes("RGBA", (int(width), int(height)), pixels),
+    }
+
+
+def _rds_discover_url(runtime_file: Optional[Path] = None, ws_url_override: Optional[str] = None) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """Resolve live Studio 2.0 WebSocket URL from RDS_WS_URL or rd_native_runtime.json."""
+    override = RDS_WS_URL if ws_url_override is None else ws_url_override
+    if override:
+        return override, None
+    rf = RDS_RUNTIME_FILE if runtime_file is None else runtime_file
+    try:
+        rt = json.loads(rf.read_text(encoding="utf-8"))
+        if not isinstance(rt, dict):
+            return None, None
+        port = int(rt.get("port", 0))
+        if port > 0:
+            return f"ws://127.0.0.1:{port}", rt
+    except Exception:
+        return None, None
+    return None, None
+
+
+def _rds_sanitize_hello(ev: Dict[str, Any]) -> Dict[str, Any]:
+    """Strip PII fields (linked_email) from rd-engine hello payloads."""
+    return {k: v for k, v in ev.items() if k != "linked_email"}
+
+
+def _rds_norm_strength(strength: float) -> float:
+    """Accept 0.0-1.0 fraction or 1-100 percentage; return clamped 0.0-1.0."""
+    val = float(strength)
+    if 1.0 < val <= 100.0:
+        val /= 100.0
+    return float(_clamp(val, 0.0, 1.0))
+
+
+def _rds_resolve_styles(style: str = "default", styles: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
+    if styles:
+        out: List[Dict[str, Any]] = []
+        for spec in styles:
+            if not isinstance(spec, dict) or not spec.get("id"):
+                raise ValueError("each entry in styles must be a dict with 'id' and optional 'weight'")
+            sid = str(spec["id"])
+            if sid not in RDS_NATIVE_STYLES:
+                raise ValueError(f"unknown style {sid!r}; options: {list(RDS_NATIVE_STYLES)}")
+            out.append({"id": sid, "weight": int(spec.get("weight", 100))})
+        return out
+    if style not in RDS_NATIVE_STYLES:
+        raise ValueError(f"unknown style {style!r}; options: {list(RDS_NATIVE_STYLES)}")
+    return [{"id": style, "weight": 100}]
+
+
+def _rds_validate_runtime_opts(
+    cache_mode: Optional[str],
+    device: Optional[str],
+    downscale_mode: Optional[str],
+) -> Tuple[str, str, str]:
+    settings = _rds_settings()
+    cm = str(cache_mode or settings.get("cache_mode") or "fast")
+    dv = str(device or settings.get("device") or "auto")
+    dm = str(downscale_mode or settings.get("downscale_mode") or "pixfix")
+    if cm not in RDS_CACHE_MODES:
+        raise ValueError(f"cache_mode must be one of {list(RDS_CACHE_MODES)}")
+    if dv not in RDS_DEVICES:
+        raise ValueError(f"device must be one of {list(RDS_DEVICES)}")
+    if dm not in RDS_DOWNSCALE_MODES:
+        raise ValueError(f"downscale_mode must be one of {list(RDS_DOWNSCALE_MODES)}")
+    return cm, dv, dm
+
+
+def _rds_snap8(val: float, lo: int = 16, hi: int = 256) -> int:
+    return max(lo, min(hi, int(round(val / 8.0)) * 8))
+
+
+def _save_pil_images(frames: List[Dict[str, Any]], prefix: str) -> List[Dict[str, Any]]:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    saved: List[Dict[str, Any]] = []
+    for i, fr in enumerate(frames):
+        pil = fr["image"]
+        seed = fr.get("seed")
+        seed_tag = f"_seed{seed}" if seed else ""
+        path = OUT_DIR / f"{prefix}_{i}{seed_tag}.png"
+        pil.save(path)
+        saved.append({
+            "path": str(path),
+            "width": pil.width,
+            "height": pil.height,
+            "seed": seed,
+        })
+    return saved
+
+
+def _save_pil_previews(previews: List[Dict[str, Any]], prefix: str) -> List[str]:
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    paths: List[str] = []
+    for i, fr in enumerate(previews):
+        try:
+            p = OUT_DIR / f"{prefix}_preview_{i:02d}.png"
+            fr["image"].save(p)
+            paths.append(str(p))
+        except Exception:
+            continue
+    return paths
+
+
+def _rds_save_result(
+    res: Dict[str, Any],
+    prefix: str,
+    save_progress: bool = False,
+    save_grid: bool = False,
+) -> Dict[str, Any]:
+    ev = res.get("event") or {}
+    finals = res.get("finals") or []
+    previews = res.get("previews") or []
+    if not finals:
+        out: Dict[str, Any] = {"ok": True}
+        if ev.get("message") is not None:
+            out["message"] = ev.get("message")
+        if ev.get("elapsed_ms") is not None:
+            out["elapsed_ms"] = ev.get("elapsed_ms")
+        return out
+    saved = _save_pil_images(finals, prefix)
+    out = {
+        "images": saved,
+        "pixel_dims": [saved[0]["width"], saved[0]["height"]],
+    }
+    if ev.get("elapsed_ms") is not None:
+        out["elapsed_ms"] = ev.get("elapsed_ms")
+    if ev.get("message"):
+        out["message"] = ev.get("message")
+    if ev.get("seed") is not None:
+        out["seed"] = ev.get("seed")
+    if save_grid:
+        out["grid"] = _save_grid(saved, prefix)
+    if save_progress and previews:
+        out["previews"] = _save_pil_previews(previews, prefix)
+    return out
+
+
+class _PersistentRDS:
+    """Persistent WebSocket client for Retro Diffusion Studio 2.0 (rd-engine)."""
+
+    def __init__(self) -> None:
+        self._ws: Optional[Any] = None
+        self._url: Optional[str] = None
+        self._runtime: Optional[Dict[str, Any]] = None
+        self._alive = False
+        self._lock = asyncio.Lock()
+        self._hello: Dict[str, Any] = {}
+        self._mcp_status: Optional[Dict[str, Any]] = None
+        # High random start avoids colliding with Aseprite Studio's Lua job IDs (1, 2, ...).
+        self._next_job_id = random.randint(100_000, 900_000)
+
+    def alloc_job_id(self) -> int:
+        self._next_job_id += 1
+        return self._next_job_id
+
+    async def _close_unlocked(self) -> None:
+        ws = self._ws
+        self._ws = None
+        self._alive = False
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+
+    async def close(self) -> None:
+        async with self._lock:
+            await self._close_unlocked()
+
+    async def _connect_unlocked(self) -> Any:
+        url, rt = _rds_discover_url()
+        if not url:
+            raise RuntimeError(
+                f"Retro Diffusion Studio 2.0 runtime file not found or invalid: {RDS_RUNTIME_FILE}"
+            )
+        ws = await websockets.connect(
+            url,
+            max_size=300 * 1024 * 1024,
+            ping_interval=None,
+            open_timeout=5,
+            close_timeout=5,
+        )
+        try:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                remaining = max(0.1, deadline - time.monotonic())
+                raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+                if isinstance(raw, (bytes, bytearray)):
+                    continue
+                ev = json.loads(raw)
+                kind = ev.get("event")
+                if kind == "hello":
+                    self._hello = _rds_sanitize_hello(ev)
+                    self._url = url
+                    self._runtime = rt
+                    return ws
+                if kind == "mcp_status":
+                    self._mcp_status = ev
+            raise RuntimeError("RD Studio engine did not send initial hello event")
+        except Exception:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+            raise
+
+    async def _ensure_unlocked(self) -> Any:
+        # Re-connect if rd-engine restarted on a different dynamic port.
+        cur_url, _ = _rds_discover_url()
+        if self._ws is not None and self._alive and cur_url and self._url == cur_url:
+            return self._ws
+        await self._close_unlocked()
+        self._ws = await self._connect_unlocked()
+        self._alive = True
+        return self._ws
+
+    async def _read_event_unlocked(self, ws: Any, timeout: float) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+        if isinstance(raw, (bytes, bytearray)):
+            return None, _rdim_unpack(raw)
+        ev = json.loads(raw)
+        if ev.get("event") == "mcp_status":
+            self._mcp_status = ev
+        return ev, None
+
+    async def request_job(
+        self,
+        cmd_payload: Dict[str, Any],
+        binary_frames: List[bytes] = (),  # type: ignore[assignment]
+        terminal_events: Tuple[str, ...] = ("job_done", "job_complete"),
+        timeout: float = GEN_TIMEOUT,
+        collect_progress: bool = False,
+    ) -> Dict[str, Any]:
+        job_id = cmd_payload.get("job_id")
+        async with self._lock:
+            last_err: Optional[Exception] = None
+            for attempt in (0, 1):
+                try:
+                    ws = await self._ensure_unlocked()
+                    for frame in binary_frames:
+                        await ws.send(frame)
+                    await ws.send(json.dumps(cmd_payload))
+                    finals: List[Dict[str, Any]] = []
+                    previews: List[Dict[str, Any]] = []
+                    deadline = time.monotonic() + timeout
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise asyncio.TimeoutError(f"RD Studio job {job_id} timed out after {timeout}s")
+                        ev, frame = await self._read_event_unlocked(ws, remaining)
+                        if frame is not None:
+                            if job_id is not None and frame["job_id"] != job_id:
+                                continue
+                            if frame["kind"] == RDS_FRAME_FINAL:
+                                finals.append(frame)
+                            elif frame["kind"] == RDS_FRAME_PREVIEW and collect_progress:
+                                previews.append(frame)
+                            continue
+                        if ev is None:
+                            continue
+                        ev_jid = ev.get("job_id")
+                        if job_id is not None and ev_jid is not None and ev_jid != job_id:
+                            continue
+                        kind = ev.get("event")
+                        if kind == "job_error":
+                            msg = ev.get("error") or ev.get("message") or "RD Studio engine reported an error"
+                            raise RuntimeError(str(msg))
+                        if kind in terminal_events:
+                            finals.sort(key=lambda f: f["index"])
+                            return {"event": ev, "finals": finals, "previews": previews}
+                except (websockets.ConnectionClosed, asyncio.IncompleteReadError, ConnectionError, OSError) as e:
+                    last_err = e
+                    await self._close_unlocked()
+                    if attempt == 1:
+                        break
+            raise RuntimeError(f"RD Studio backend connection failed: {last_err}")
+
+    async def request_simple(
+        self,
+        cmd_payload: Dict[str, Any],
+        expected_event: str,
+        timeout: float = 30.0,
+        done_pred: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        async with self._lock:
+            last_err: Optional[Exception] = None
+            for attempt in (0, 1):
+                try:
+                    ws = await self._ensure_unlocked()
+                    await ws.send(json.dumps(cmd_payload))
+                    deadline = time.monotonic() + timeout
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise asyncio.TimeoutError(
+                                f"RD Studio waiting for {expected_event!r} timed out after {timeout}s"
+                            )
+                        ev, _ = await self._read_event_unlocked(ws, remaining)
+                        if ev is None:
+                            continue
+                        kind = ev.get("event")
+                        if kind == "job_error":
+                            msg = ev.get("error") or ev.get("message") or "RD Studio engine reported an error"
+                            raise RuntimeError(str(msg))
+                        if kind == expected_event and (done_pred is None or done_pred(ev)):
+                            return ev
+                except (websockets.ConnectionClosed, asyncio.IncompleteReadError, ConnectionError, OSError) as e:
+                    last_err = e
+                    await self._close_unlocked()
+                    if attempt == 1:
+                        break
+            raise RuntimeError(f"RD Studio backend connection failed: {last_err}")
+
+    async def send_only(self, cmd_payload: Dict[str, Any]) -> None:
+        async with self._lock:
+            ws = await self._ensure_unlocked()
+            await ws.send(json.dumps(cmd_payload))
+
+
+RDS_CONN = _PersistentRDS()
+
+
+def _invalidate_rds_cache() -> None:
+    """Drop the cached Studio 2.0 availability reading."""
+    _RDS_CACHE.update(ts=0.0, ok=None, detail="", url="")
+
+
+# --- Studio 2.0 lifecycle / status (ungated) --------------------------------
+@mcp.tool()
+async def rds_status(include_models: bool = False) -> Dict[str, Any]:
+    """Check whether Retro Diffusion Studio 2.0 (rd-engine) is reachable.
+
+    Discovers the live WebSocket port from rd_native_runtime.json (or RDS_WS_URL).
+    Never exposes linked_email or API keys. Set include_models=True to also scan
+    installed local models and styles.
+    """
+    ok, detail = await _rds_available(force=True)
+    url, rt = _rds_discover_url()
+    if not ok:
+        return {
+            "backend": "down",
+            "error": detail,
+            "url": url,
+            "engine_installed": RDS_ENGINE_EXE.is_file(),
+            "engine_exe": str(RDS_ENGINE_EXE),
+            "ext_dir": str(RDS_EXT_DIR),
+            "config_dir": str(RDS_CONFIG_DIR),
+            "runtime_file": str(RDS_RUNTIME_FILE),
+            "hint": "Start Retro Diffusion Studio 2.0 headless with rds_start_backend, "
+            "or open Retro Diffusion Studio inside Aseprite.",
+        }
+    hw = dict(RDS_CONN._hello)
+    try:
+        async with RDS_CONN._lock:
+            ws = await RDS_CONN._ensure_unlocked()
+            hw = dict(RDS_CONN._hello)
+            await ws.send(json.dumps({"cmd": "ping"}))
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                ev, _ = await RDS_CONN._read_event_unlocked(ws, max(0.1, deadline - time.monotonic()))
+                if ev and ev.get("event") == "pong":
+                    for k in ("vram_used_mb", "vram_total_mb", "ram_used_mb"):
+                        if ev.get(k) is not None:
+                            hw[k] = ev[k]
+                    break
+    except Exception as e:
+        return {"backend": "down", "error": str(e), "url": url, "runtime_file": str(RDS_RUNTIME_FILE)}
+    out: Dict[str, Any] = {
+        "backend": "up",
+        "url": url,
+        "runtime": rt,
+        "detail": detail,
+        "hardware": hw,
+        "builtin_mcp": RDS_CONN._mcp_status,
+        "paths": {
+            "ext_dir": str(RDS_EXT_DIR),
+            "config_dir": str(RDS_CONFIG_DIR),
+            "engine_exe": str(RDS_ENGINE_EXE),
+            "runtime_file": str(RDS_RUNTIME_FILE),
+            "model_dir": _rds_model_dir(),
+            "style_dir": _rds_style_dir(),
+        },
+    }
+    if include_models:
+        out["models"] = await rds_list_models()
+    return out
+
+
+@mcp.tool()
+async def rds_start_backend(timeout: int = 60) -> Dict[str, Any]:
+    """Launch Retro Diffusion Studio 2.0 (rd-engine) headless if not already running.
+
+    Does not require Aseprite to be open. Logs to <RDS_CONFIG_DIR>/logs/rds-mcp-backend.log.
+    """
+    _invalidate_rds_cache()
+    st = await rds_status()
+    if st.get("backend") == "up":
+        return {"started": False, "reason": "already running", **st}
+    if not RDS_ENGINE_EXE.is_file():
+        return {
+            "started": False,
+            "error": f"rd-engine binary not found at {RDS_ENGINE_EXE}; install Retro Diffusion Studio 2.0 in Aseprite or set RDS_ENGINE_EXE",
+        }
+    try:
+        if RDS_RUNTIME_FILE.exists():
+            RDS_RUNTIME_FILE.unlink()
+    except OSError:
+        pass
+    log_dir = RDS_CONFIG_DIR / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "rds-mcp-backend.log"
+    logf = open(log_path, "ab", buffering=0)
+    try:
+        subprocess.Popen(
+            [
+                str(RDS_ENGINE_EXE),
+                "--runtime-file", str(RDS_RUNTIME_FILE),
+                "--ext-dir", str(RDS_EXT_DIR),
+                "--data-dir", str(RDS_EXT_DIR / "data"),
+                "--port", "0",
+            ],
+            cwd=str(RDS_ENGINE_EXE.parent),
+            creationflags=_CREATE_NO_WINDOW,
+            stdout=logf,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            **_hide_startup(),
+        )
+    finally:
+        logf.close()
+    for _ in range(max(1, int(timeout))):
+        await asyncio.sleep(1)
+        ok, _ = await _rds_available(force=True)
+        if ok:
+            _invalidate_rds_cache()
+            st = await rds_status()
+            return {"started": True, "log": str(log_path), **st}
+    return {"started": False, "error": f"Studio backend did not come up within {timeout}s", "log": str(log_path)}
+
+
+@mcp.tool()
+async def rds_stop_backend() -> Dict[str, Any]:
+    """Ask the Retro Diffusion Studio 2.0 engine (rd-engine) to shut down."""
+    try:
+        await RDS_CONN.send_only({"cmd": "shutdown"})
+        return {"stopped": True}
+    except Exception as e:
+        return {"stopped": False, "error": str(e)}
+    finally:
+        await RDS_CONN.close()
+        _invalidate_rds_cache()
+
+
+# --- Studio 2.0 management / catalog (gated) --------------------------------
+@mcp.tool()
+async def rds_list_models(model_dir: Optional[str] = None, style_dir: Optional[str] = None) -> Dict[str, Any]:
+    """List installed Retro Diffusion Studio 2.0 local models, styles and valid option enums."""
+    mdir = _rds_model_dir(model_dir)
+    sdir = _rds_style_dir(style_dir)
+    settings = _rds_settings()
+    ev = await RDS_CONN.request_simple(
+        {
+            "cmd": "list_models",
+            "model_dir": mdir,
+            "style_dir": sdir,
+            "llm_endpoint": str(settings.get("llm_endpoint") or ""),
+        },
+        expected_event="models_list",
+        timeout=30.0,
+    )
+    out = dict(ev)
+    out["model_dir"] = mdir
+    out["style_dir"] = sdir
+    out["options"] = {
+        "native_style_ids": list(RDS_NATIVE_STYLES),
+        "edit_modes": list(RDS_EDIT_MODES),
+        "cache_modes": list(RDS_CACHE_MODES),
+        "devices": list(RDS_DEVICES),
+        "downscale_modes": list(RDS_DOWNSCALE_MODES),
+        "pixfix_modes": list(RDS_PIXFIX_MODES),
+        "dither_modes": list(RDS_DITHER_MODES),
+    }
+    return out
+
+
+@mcp.tool()
+async def rds_preload_models(
+    style: str = "default",
+    device: Optional[str] = None,
+    timeout: float = 120.0,
+) -> Dict[str, Any]:
+    """Preload RD Native weights and the chosen style LoRA into VRAM/RAM."""
+    if style not in RDS_NATIVE_STYLES:
+        raise ValueError(f"unknown style {style!r}; options: {list(RDS_NATIVE_STYLES)}")
+    _, dv, _ = _rds_validate_runtime_opts(None, device, None)
+    ev = await RDS_CONN.request_simple(
+        {
+            "cmd": "preload_models",
+            "model_dir": _rds_model_dir(),
+            "style_dir": _rds_style_dir(),
+            "style_id": style,
+            "device": dv,
+        },
+        expected_event="preload_status",
+        timeout=float(timeout),
+        done_pred=lambda e: bool(e.get("done")),
+    )
+    return {"ok": True, "style": style, "device": dv, "status": ev}
+
+
+@mcp.tool()
+async def rds_unload_models() -> Dict[str, Any]:
+    """Release cached Studio 2.0 model weights from VRAM/RAM and report updated memory usage."""
+    await RDS_CONN.send_only({"cmd": "unload_models"})
+    await asyncio.sleep(0.25)
+    ev = await RDS_CONN.request_simple({"cmd": "ping"}, expected_event="pong", timeout=10.0)
+    return {
+        "ok": True,
+        "vram_used_mb": ev.get("vram_used_mb"),
+        "vram_total_mb": ev.get("vram_total_mb"),
+        "ram_used_mb": ev.get("ram_used_mb"),
+    }
+
+
+@mcp.tool()
+async def rds_cancel() -> Dict[str, Any]:
+    """Cancel the active Retro Diffusion Studio 2.0 job."""
+    await RDS_CONN.send_only({"cmd": "cancel"})
+    return {"ok": True, "sent": "cancel"}
+
+
+# --- Studio 2.0 local generation (gated) ------------------------------------
+@mcp.tool()
+async def rds_generate(
+    prompt: str,
+    style: str = "default",
+    styles: Optional[List[Dict[str, Any]]] = None,
+    width: int = 128,
+    height: int = 128,
+    steps: int = 20,
+    guidance: float = 4.0,
+    seed: int = 0,
+    num_images: int = 1,
+    negative_prompt: str = "",
+    reference_paths: Optional[List[str]] = None,
+    palette_path: Optional[str] = None,
+    tile_x: bool = False,
+    tile_y: bool = False,
+    remove_bg: bool = False,
+    auto_palettize: bool = True,
+    palette_colors: int = 0,
+    cache_mode: Optional[str] = None,
+    device: Optional[str] = None,
+    downscale_mode: Optional[str] = None,
+    save_progress: bool = False,
+    save_grid: bool = False,
+    return_image: bool = False,
+) -> Any:
+    """Text-to-image generation with Retro Diffusion Studio 2.0 (RD Native, local/free)."""
+    if not prompt or not prompt.strip():
+        raise ValueError("prompt is required")
+    style_list = _rds_resolve_styles(style, styles)
+    cm, dv, dm = _rds_validate_runtime_opts(cache_mode, device, downscale_mode)
+    refs = list(reference_paths or [])
+    if len(refs) > 4:
+        raise ValueError("reference_paths supports at most 4 images")
+    job_id = RDS_CONN.alloc_job_id()
+    frames: List[bytes] = []
+    if palette_path:
+        frames.append(_rdim_pack_file(RDS_FRAME_PALETTE, job_id, 0, True, 0, palette_path))
+    for i, rp in enumerate(refs):
+        frames.append(_rdim_pack_file(RDS_FRAME_REF, job_id, i, i == len(refs) - 1, 0, rp))
+    payload = {
+        "cmd": "generate_native",
+        "job_id": job_id,
+        "model_dir": _rds_model_dir(),
+        "style_dir": _rds_style_dir(),
+        "prompt": prompt.strip(),
+        "negative_prompt": negative_prompt,
+        "width": max(16, int(width)),
+        "height": max(16, int(height)),
+        "steps": int(steps),
+        "guidance": float(guidance),
+        "seed": int(seed),
+        "num_images": max(1, int(num_images)),
+        "strength": 1.0,
+        "styles": style_list,
+        "tile_x": bool(tile_x),
+        "tile_y": bool(tile_y),
+        "remove_bg": bool(remove_bg),
+        "auto_palettize": bool(auto_palettize),
+        "use_sprite_palette": bool(palette_path),
+        "palette_colors": int(palette_colors),
+        "preview": bool(save_progress),
+        "cache_mode": cm,
+        "device": dv,
+        "downscale_mode": dm,
+        "edit_mode": "txt2img",
+        "has_input_image": False,
+        "has_mask_image": False,
+        "ref_count": len(refs),
+    }
+    res = await RDS_CONN.request_job(payload, binary_frames=frames, collect_progress=save_progress)
+    return _rds_save_result(res, _safe_prefix("rds_" + prompt), save_progress, save_grid)
+
+
+@mcp.tool()
+async def rds_edit(
+    edit_mode: str,
+    prompt: str = "",
+    image_path: Optional[str] = None,
+    mask_path: Optional[str] = None,
+    reference_paths: Optional[List[str]] = None,
+    strength: float = 0.75,
+    style: str = "default",
+    styles: Optional[List[Dict[str, Any]]] = None,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    steps: int = 20,
+    guidance: float = 4.0,
+    seed: int = 0,
+    num_images: int = 1,
+    negative_prompt: str = "",
+    palette_path: Optional[str] = None,
+    tile_x: Optional[bool] = None,
+    tile_y: Optional[bool] = None,
+    remove_bg: bool = False,
+    auto_palettize: Optional[bool] = None,
+    palette_colors: int = 0,
+    cache_mode: Optional[str] = None,
+    device: Optional[str] = None,
+    downscale_mode: Optional[str] = None,
+    save_progress: bool = False,
+    save_grid: bool = False,
+    return_image: bool = False,
+) -> Any:
+    """Local RD Native image editing: inpaint | ref_edit | sketch | seam_tile."""
+    if edit_mode not in RDS_EDIT_MODES:
+        raise ValueError(f"edit_mode must be one of {list(RDS_EDIT_MODES)}")
+    style_list = _rds_resolve_styles(style, styles)
+    cm, dv, dm = _rds_validate_runtime_opts(cache_mode, device, downscale_mode)
+    eff_prompt = (prompt or "").strip()
+    refs = list(reference_paths or [])
+    if len(refs) > 4:
+        raise ValueError("reference_paths supports at most 4 images")
+
+    job_id = RDS_CONN.alloc_job_id()
+    frames: List[bytes] = []
+    has_input = False
+    has_mask = False
+    ref_count = 0
+    anchor_path: Optional[str] = image_path
+
+    if edit_mode == "inpaint":
+        if not image_path or not mask_path:
+            raise ValueError("inpaint requires both image_path and mask_path")
+        if not eff_prompt:
+            raise ValueError("inpaint requires a prompt")
+        frames.append(_rdim_pack_file(RDS_FRAME_INPUT, job_id, 0, True, 0, image_path))
+        frames.append(_rdim_pack_file(RDS_FRAME_MASK, job_id, 0, True, 0, mask_path))
+        has_input = True
+        has_mask = True
+    elif edit_mode == "ref_edit":
+        if not eff_prompt:
+            raise ValueError("ref_edit requires a prompt")
+        if not refs and image_path:
+            refs = [image_path]
+        if not refs:
+            raise ValueError("ref_edit requires image_path or reference_paths")
+        anchor_path = image_path or refs[0]
+        for i, rp in enumerate(refs):
+            frames.append(_rdim_pack_file(RDS_FRAME_REF, job_id, i, i == len(refs) - 1, 0, rp))
+        ref_count = len(refs)
+        frames.append(_rdim_pack_file(RDS_FRAME_INPUT, job_id, 0, True, 0, anchor_path))
+        has_input = True
+    elif edit_mode == "sketch":
+        if not image_path:
+            raise ValueError("sketch requires image_path")
+        if not eff_prompt:
+            eff_prompt = "clean finished pixel art based on the rough sketch"
+        frames.append(_rdim_pack_file(RDS_FRAME_INPUT, job_id, 0, True, 0, image_path))
+        has_input = True
+    else:  # seam_tile
+        if not image_path:
+            raise ValueError("seam_tile requires image_path")
+        if not eff_prompt:
+            eff_prompt = "seamless pixel art texture"
+        frames.append(_rdim_pack_file(RDS_FRAME_INPUT, job_id, 0, True, 0, image_path))
+        has_input = True
+
+    if palette_path:
+        frames.append(_rdim_pack_file(RDS_FRAME_PALETTE, job_id, 0, True, 0, palette_path))
+
+    def_w, def_h = 128, 128
+    if anchor_path:
+        with Image.open(anchor_path) as im:
+            def_w, def_h = im.size
+    out_w = max(16, int(width if width is not None else def_w))
+    out_h = max(16, int(height if height is not None else def_h))
+
+    tx = bool(tile_x) if tile_x is not None else (edit_mode == "seam_tile")
+    ty = bool(tile_y) if tile_y is not None else (edit_mode == "seam_tile")
+    auto_pal = bool(auto_palettize) if auto_palettize is not None else (edit_mode not in ("inpaint", "ref_edit"))
+
+    payload = {
+        "cmd": "generate_native",
+        "job_id": job_id,
+        "model_dir": _rds_model_dir(),
+        "style_dir": _rds_style_dir(),
+        "prompt": eff_prompt,
+        "negative_prompt": negative_prompt,
+        "width": out_w,
+        "height": out_h,
+        "steps": int(steps),
+        "guidance": float(guidance),
+        "seed": int(seed),
+        "num_images": max(1, int(num_images)),
+        "strength": _rds_norm_strength(strength),
+        "styles": style_list,
+        "tile_x": tx,
+        "tile_y": ty,
+        "remove_bg": bool(remove_bg),
+        "auto_palettize": auto_pal,
+        "use_sprite_palette": bool(palette_path),
+        "palette_colors": int(palette_colors),
+        "preview": bool(save_progress),
+        "cache_mode": cm,
+        "device": dv,
+        "downscale_mode": dm,
+        "edit_mode": edit_mode,
+        "has_input_image": has_input,
+        "has_mask_image": has_mask,
+        "ref_count": ref_count,
+    }
+    res = await RDS_CONN.request_job(payload, binary_frames=frames, collect_progress=save_progress)
+    return _rds_save_result(res, _safe_prefix(f"rds_{edit_mode}_{eff_prompt}"), save_progress, save_grid)
+
+
+@mcp.tool()
+async def rds_pixelate(
+    image_path: str,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    max_side: int = 128,
+    prompt: str = "",
+    steps: int = 20,
+    guidance: float = 4.0,
+    seed: int = 0,
+    remove_bg: bool = False,
+    auto_palettize: bool = True,
+    palette_path: Optional[str] = None,
+    palette_colors: int = 0,
+    cache_mode: Optional[str] = None,
+    device: Optional[str] = None,
+    downscale_mode: Optional[str] = None,
+    save_progress: bool = False,
+    return_image: bool = False,
+) -> Any:
+    """Convert any photo, render or drawing into crisp RD Native pixel art (local/free)."""
+    cm, dv, dm = _rds_validate_runtime_opts(cache_mode, device, downscale_mode)
+    if width is None or height is None:
+        with Image.open(image_path) as im:
+            sw, sh = im.size
+        cap = max(32, min(256, int(max_side)))
+        if sw >= sh:
+            auto_w = cap
+            auto_h = _rds_snap8(cap * sh / max(1, sw))
+        else:
+            auto_h = cap
+            auto_w = _rds_snap8(cap * sw / max(1, sh))
+        out_w = max(16, int(width if width is not None else auto_w))
+        out_h = max(16, int(height if height is not None else auto_h))
+    else:
+        out_w, out_h = max(16, int(width)), max(16, int(height))
+
+    job_id = RDS_CONN.alloc_job_id()
+    frames: List[bytes] = [_rdim_pack_file(RDS_FRAME_REF, job_id, 0, True, 0, image_path)]
+    if palette_path:
+        frames.append(_rdim_pack_file(RDS_FRAME_PALETTE, job_id, 0, True, 0, palette_path))
+    payload = {
+        "cmd": "generate_native",
+        "job_id": job_id,
+        "model_dir": _rds_model_dir(),
+        "style_dir": _rds_style_dir(),
+        "prompt": (prompt or "").strip(),
+        "negative_prompt": "",
+        "width": out_w,
+        "height": out_h,
+        "steps": int(steps),
+        "guidance": float(guidance),
+        "seed": int(seed),
+        "num_images": 1,
+        "strength": 1.0,
+        "styles": [{"id": "pixelate", "weight": 100}],
+        "tile_x": False,
+        "tile_y": False,
+        "remove_bg": bool(remove_bg),
+        "auto_palettize": bool(auto_palettize),
+        "use_sprite_palette": bool(palette_path),
+        "palette_colors": int(palette_colors),
+        "preview": bool(save_progress),
+        "cache_mode": cm,
+        "device": dv,
+        "downscale_mode": dm,
+        "edit_mode": "pixelate",
+        "has_input_image": False,
+        "has_mask_image": False,
+        "has_palette_image": bool(palette_path),
+        "ref_count": 1,
+    }
+    res = await RDS_CONN.request_job(payload, binary_frames=frames, collect_progress=save_progress)
+    return _rds_save_result(res, _safe_prefix("rds_pixelate_" + (prompt or Path(image_path).stem)), save_progress, False)
+
+
+@mcp.tool()
+async def rds_flow64(
+    prompt: str,
+    steps: int = 16,
+    guidance: float = 4.0,
+    seed: int = 0,
+    transparent: bool = False,
+    palette_path: Optional[str] = None,
+    return_image: bool = False,
+) -> Any:
+    """Fast 64x64 sprite generation with the dedicated local RD Flow 64 model."""
+    if not prompt or not prompt.strip():
+        raise ValueError("prompt is required")
+    job_id = RDS_CONN.alloc_job_id()
+    frames: List[bytes] = []
+    if palette_path:
+        frames.append(_rdim_pack_file(RDS_FRAME_PALETTE, job_id, 0, True, 0, palette_path))
+    payload = {
+        "cmd": "generate_flow64",
+        "job_id": job_id,
+        "model_dir": _rds_model_dir(),
+        "prompt": prompt.strip(),
+        "steps": int(steps),
+        "guidance": float(guidance),
+        "seed": int(seed),
+        "transparent": bool(transparent),
+        "use_sprite_palette": bool(palette_path),
+    }
+    res = await RDS_CONN.request_job(payload, binary_frames=frames)
+    return _rds_save_result(res, _safe_prefix("rds_flow64_" + prompt), False, False)
+
+
+# --- Studio 2.0 local Rust/ONNX pixel tools (gated) -------------------------
+@mcp.tool()
+async def rds_remove_bg(
+    image_path: str,
+    hard_edges: bool = True,
+    resolution: int = 0,
+    return_image: bool = False,
+) -> Any:
+    """Remove background using Studio 2.0's local BiRefNet pixel-art-aware model."""
+    job_id = RDS_CONN.alloc_job_id()
+    frames = [_rdim_pack_file(RDS_FRAME_INPUT, job_id, 0, True, 0, image_path)]
+    payload = {
+        "cmd": "remove_bg",
+        "job_id": job_id,
+        "model_dir": _rds_model_dir(),
+        "resolution": int(resolution),
+        "hard_edges": bool(hard_edges),
+    }
+    res = await RDS_CONN.request_job(payload, binary_frames=frames)
+    return _rds_save_result(res, _safe_prefix("rds_rembg_" + Path(image_path).stem))
+
+
+@mcp.tool()
+async def rds_pix_fix(
+    image_path: str,
+    mode: str = "standard",
+    target_w: int = 0,
+    target_h: int = 0,
+    forced_cell: float = 0.0,
+    return_image: bool = False,
+) -> Any:
+    """Run Studio 2.0 Pixel Fixer (standard Rust grid solver or neural mode)."""
+    if mode not in RDS_PIXFIX_MODES:
+        raise ValueError(f"mode must be one of {list(RDS_PIXFIX_MODES)}")
+    job_id = RDS_CONN.alloc_job_id()
+    frames = [_rdim_pack_file(RDS_FRAME_INPUT, job_id, 0, True, 0, image_path)]
+    payload = {
+        "cmd": "pix_fix",
+        "job_id": job_id,
+        "model_dir": _rds_model_dir(),
+        "mode": mode,
+        "target_w": int(target_w),
+        "target_h": int(target_h),
+        "forced_cell": float(forced_cell),
+    }
+    res = await RDS_CONN.request_job(payload, binary_frames=frames)
+    return _rds_save_result(res, _safe_prefix("rds_pixfix_" + Path(image_path).stem))
+
+
+@mcp.tool()
+async def rds_palettize(
+    image_path: str,
+    colors: int = 16,
+    auto_colors: bool = False,
+    dithering: str = "none",
+    strength: float = 0.35,
+    denoise: bool = False,
+    smoothness: float = 0.0,
+    intensity: float = 0.0,
+    use_som: bool = False,
+    palette_path: Optional[str] = None,
+    return_image: bool = False,
+) -> Any:
+    """Reduce an image to a crisp palette using Studio 2.0's local Rust palettizer."""
+    if dithering not in RDS_DITHER_MODES:
+        raise ValueError(f"dithering must be one of {list(RDS_DITHER_MODES)}")
+    job_id = RDS_CONN.alloc_job_id()
+    frames = [_rdim_pack_file(RDS_FRAME_INPUT, job_id, 0, True, 0, image_path)]
+    if palette_path:
+        frames.append(_rdim_pack_file(RDS_FRAME_PALETTE, job_id, 0, True, 0, palette_path))
+    is_auto = (not palette_path) and bool(auto_colors)
+    payload = {
+        "cmd": "palettize",
+        "job_id": job_id,
+        "colors": 0 if is_auto else int(colors),
+        "auto_colors": is_auto,
+        "dithering": dithering,
+        "strength": _rds_norm_strength(strength),
+        "denoise": bool(denoise),
+        "smoothness": float(smoothness),
+        "intensity": float(intensity),
+        "use_som": (not is_auto) and (not palette_path) and bool(use_som),
+        "has_palette_image": bool(palette_path),
+    }
+    res = await RDS_CONN.request_job(payload, binary_frames=frames)
+    return _rds_save_result(res, _safe_prefix("rds_pal_" + Path(image_path).stem))
+
+
+@mcp.tool()
+async def rds_color_transfer(
+    image_path: str,
+    reference_path: str,
+    mode: str = "pca",
+    strict: bool = False,
+    return_image: bool = False,
+) -> Any:
+    """Transfer palette mood or strictly snap colors from a reference image (Studio 2.0)."""
+    job_id = RDS_CONN.alloc_job_id()
+    frames = [
+        _rdim_pack_file(RDS_FRAME_INPUT, job_id, 0, True, 0, image_path),
+        _rdim_pack_file(RDS_FRAME_PALETTE, job_id, 0, True, 0, reference_path),
+    ]
+    payload = {
+        "cmd": "color_transfer",
+        "job_id": job_id,
+        "mode": mode,
+        "strict": bool(strict),
+    }
+    res = await RDS_CONN.request_job(payload, binary_frames=frames)
+    return _rds_save_result(res, _safe_prefix("rds_colortransfer_" + Path(image_path).stem))
+
+
+@mcp.tool()
+async def rds_kcentroid(
+    image_path: str,
+    target_w: int = 64,
+    target_h: int = 64,
+    centroids: int = 2,
+    outline_expansion: bool = False,
+    return_image: bool = False,
+) -> Any:
+    """Downscale an image with Studio 2.0's local Rust K-Centroid downscaler."""
+    job_id = RDS_CONN.alloc_job_id()
+    frames = [_rdim_pack_file(RDS_FRAME_INPUT, job_id, 0, True, 0, image_path)]
+    payload = {
+        "cmd": "k_centroid",
+        "job_id": job_id,
+        "target_w": int(target_w),
+        "target_h": int(target_h),
+        "centroids": int(centroids),
+        "outline_expansion": bool(outline_expansion),
+    }
+    res = await RDS_CONN.request_job(payload, binary_frames=frames)
+    return _rds_save_result(res, _safe_prefix("rds_kcentroid_" + Path(image_path).stem))
+
+
+@mcp.tool()
+async def rds_rotate(
+    image_path: str,
+    angle: float = 45.0,
+    return_image: bool = False,
+) -> Any:
+    """Clean non-clipping pixel-art rotation with expanded bounding box (Studio 2.0)."""
+    job_id = RDS_CONN.alloc_job_id()
+    frames = [_rdim_pack_file(RDS_FRAME_INPUT, job_id, 0, True, 0, image_path)]
+    payload = {
+        "cmd": "rotate",
+        "job_id": job_id,
+        "angle": float(angle),
+    }
+    res = await RDS_CONN.request_job(payload, binary_frames=frames)
+    return _rds_save_result(res, _safe_prefix("rds_rotate_" + Path(image_path).stem))
+
+
+# --- Studio 2.0 local LLM / VLM helpers (gated) -----------------------------
+@mcp.tool()
+async def rds_expand_prompt(
+    prompt: str = "",
+    image_path: Optional[str] = None,
+    mask_path: Optional[str] = None,
+    style_id: str = "default",
+    style_label: Optional[str] = None,
+    width: int = 128,
+    height: int = 128,
+    remove_bg: bool = False,
+    edit_mode: str = "txt2img",
+    custom_instructions: str = "",
+) -> Dict[str, Any]:
+    """Expand a brief prompt (optionally inspecting an image/mask) via local Qwen3-VL."""
+    if style_id not in RDS_NATIVE_STYLES:
+        raise ValueError(f"unknown style_id {style_id!r}; options: {list(RDS_NATIVE_STYLES)}")
+    job_id = RDS_CONN.alloc_job_id()
+    frames: List[bytes] = []
+    if image_path:
+        frames.append(_rdim_pack_file(RDS_FRAME_INPUT, job_id, 0, True, 0, image_path))
+    if mask_path:
+        frames.append(_rdim_pack_file(RDS_FRAME_MASK, job_id, 0, True, 0, mask_path))
+    is_edit = edit_mode != "txt2img"
+    payload = {
+        "cmd": "expand_prompt",
+        "job_id": job_id,
+        "model_dir": _rds_model_dir(),
+        "prompt": prompt,
+        "style_id": style_id,
+        "style_label": style_label or style_id.replace("_", " ").title(),
+        "width": max(16, int(width)),
+        "height": max(16, int(height)),
+        "remove_bg": bool(remove_bg),
+        "is_edit": is_edit,
+        "has_image": bool(image_path),
+        "has_mask": bool(mask_path),
+        "edit_mode": edit_mode,
+        "custom_instructions": custom_instructions,
+    }
+    res = await RDS_CONN.request_job(payload, binary_frames=frames, terminal_events=("prompt_expanded",), timeout=180.0)
+    ev = res.get("event") or {}
+    val = ev.get("result")
+    return val if isinstance(val, dict) else {"result": val}
+
+
+@mcp.tool()
+async def rds_decide_settings(prompt: str, has_image: bool = False) -> Dict[str, Any]:
+    """Recommend size, style, tiling, background removal and engine using the local LLM."""
+    if not prompt or not prompt.strip():
+        raise ValueError("prompt is required")
+    job_id = RDS_CONN.alloc_job_id()
+    payload = {
+        "cmd": "decide_settings",
+        "job_id": job_id,
+        "model_dir": _rds_model_dir(),
+        "prompt": prompt.strip(),
+        "has_image": bool(has_image),
+    }
+    res = await RDS_CONN.request_job(payload, terminal_events=("decision",), timeout=120.0)
+    ev = res.get("event") or {}
+    val = ev.get("result")
+    return val if isinstance(val, dict) else {"result": val}
+
+
+# --- Studio 2.0 Cloud API v2 tools (gated) ----------------------------------
+@mcp.tool()
+async def rds_cloud_catalog(api_key: Optional[str] = None) -> Dict[str, Any]:
+    """Sync the live Retro Diffusion Cloud API v2 catalog (styles, edit tools, balance)."""
+    job_id = RDS_CONN.alloc_job_id()
+    payload = {
+        "cmd": "sync_cloud_catalog",
+        "job_id": job_id,
+        "api_key": _rds_api_key(api_key, allow_empty=True),
+        "cache_path": str(RDS_EXT_DIR / "data" / "cloud_catalog_cache.json"),
+    }
+    res = await RDS_CONN.request_job(payload, terminal_events=("cloud_catalog",), timeout=60.0)
+    ev = res.get("event") or {}
+    cat = ev.get("catalog")
+    return cat if isinstance(cat, dict) else {"catalog": cat}
+
+
+@mcp.tool()
+async def rds_cloud_generate(
+    prompt: str,
+    prompt_style: str = "rd_pro__default",
+    model: Optional[str] = None,
+    width: int = 128,
+    height: int = 128,
+    negative: Optional[str] = None,
+    seed: int = 0,
+    num_images: int = 1,
+    strength: Optional[float] = None,
+    input_image_path: Optional[str] = None,
+    reference_paths: Optional[List[str]] = None,
+    palette_path: Optional[str] = None,
+    tile_x: bool = False,
+    tile_y: bool = False,
+    remove_bg: bool = False,
+    return_spritesheet: bool = False,
+    bypass_prompt_expansion: bool = False,
+    check_cost: bool = False,
+    api_key: Optional[str] = None,
+    save_grid: bool = False,
+    return_image: bool = False,
+) -> Any:
+    """Retro Diffusion Cloud API v2 generation (set check_cost=True for a free quote)."""
+    key = _rds_api_key(api_key, allow_empty=False)
+    refs = list(reference_paths or [])
+    if len(refs) > 4:
+        raise ValueError("reference_paths supports at most 4 images")
+    job_id = RDS_CONN.alloc_job_id()
+    frames: List[bytes] = []
+    if input_image_path:
+        frames.append(_rdim_pack_file(RDS_FRAME_INPUT, job_id, 0, True, 0, input_image_path))
+    if palette_path:
+        frames.append(_rdim_pack_file(RDS_FRAME_PALETTE, job_id, 0, True, 0, palette_path))
+    for i, rp in enumerate(refs):
+        frames.append(_rdim_pack_file(RDS_FRAME_REF, job_id, i, i == len(refs) - 1, 0, rp))
+    eff_strength = _rds_norm_strength(strength) if (input_image_path and strength is not None) else None
+    payload = {
+        "cmd": "cloud_v2_generate",
+        "job_id": job_id,
+        "api_key": key,
+        "prompt": prompt,
+        "prompt_style": prompt_style,
+        "model": model,
+        "width": int(width),
+        "height": int(height),
+        "negative": negative or None,
+        "seed": int(seed),
+        "num_images": max(1, int(num_images)),
+        "strength": eff_strength,
+        "tile_x": bool(tile_x),
+        "tile_y": bool(tile_y),
+        "remove_bg": bool(remove_bg),
+        "return_spritesheet": bool(return_spritesheet),
+        "bypass_prompt_expansion": bool(bypass_prompt_expansion),
+        "check_cost": bool(check_cost),
+        "has_input_image": bool(input_image_path),
+        "has_palette_image": bool(palette_path),
+        "ref_count": len(refs),
+    }
+    res = await RDS_CONN.request_job(payload, binary_frames=frames)
+    return _rds_save_result(res, _safe_prefix("rds_cloud_" + prompt), False, save_grid)
+
+
+@mcp.tool()
+async def rds_cloud_edit(
+    tool_id: str,
+    image_path: Optional[str] = None,
+    mask_path: Optional[str] = None,
+    palette_path: Optional[str] = None,
+    prompt: str = "",
+    fields: Optional[Dict[str, Any]] = None,
+    estimate_only: bool = False,
+    api_key: Optional[str] = None,
+    return_image: bool = False,
+) -> Any:
+    """Retro Diffusion Cloud API v2 edit tool (set estimate_only=True for a free quote)."""
+    if not tool_id or not tool_id.strip():
+        raise ValueError("tool_id is required")
+    key = _rds_api_key(api_key, allow_empty=False)
+    job_id = RDS_CONN.alloc_job_id()
+    frames: List[bytes] = []
+    if image_path:
+        frames.append(_rdim_pack_file(RDS_FRAME_INPUT, job_id, 0, True, 0, image_path))
+    if mask_path:
+        frames.append(_rdim_pack_file(RDS_FRAME_MASK, job_id, 0, True, 0, mask_path))
+    if palette_path:
+        frames.append(_rdim_pack_file(RDS_FRAME_PALETTE, job_id, 0, True, 0, palette_path))
+    eff_fields = dict(fields or {})
+    if prompt and "prompt" not in eff_fields:
+        eff_fields["prompt"] = prompt
+    payload = {
+        "cmd": "cloud_v2_edit_tool",
+        "job_id": job_id,
+        "api_key": key,
+        "tool_id": tool_id.strip(),
+        "estimate_only": bool(estimate_only),
+        "fields": eff_fields,
+        "has_input_image": bool(image_path),
+        "has_mask_image": bool(mask_path),
+        "has_palette_image": bool(palette_path),
+    }
+    res = await RDS_CONN.request_job(payload, binary_frames=frames)
+    return _rds_save_result(res, _safe_prefix("rds_cloud_edit_" + tool_id), False, False)
 
 
 # ---------------------------------------------------------------------------
@@ -4554,7 +5932,43 @@ def ase_run_lua(script: str, sprite_path: str = "") -> Dict[str, Any]:
 # Availability probes, call-time gating, image-content return
 # ---------------------------------------------------------------------------
 _RD_CACHE: Dict[str, Any] = {"ts": 0.0, "ok": None, "detail": ""}
+_RDS_CACHE: Dict[str, Any] = {"ts": 0.0, "ok": None, "detail": "", "url": ""}
 _ASE_CACHE: Dict[str, Any] = {"ts": 0.0, "ok": None, "detail": ""}
+
+
+async def _rds_available(force: bool = False) -> Tuple[bool, str]:
+    now = time.time()
+    url, _ = _rds_discover_url()
+    if (
+        not force
+        and _RDS_CACHE["ok"] is not None
+        and _RDS_CACHE.get("url") == (url or "")
+        and now - _RDS_CACHE["ts"] < 30
+    ):
+        return _RDS_CACHE["ok"], _RDS_CACHE["detail"]
+    if not url:
+        ok, detail = False, f"no live runtime port ({RDS_RUNTIME_FILE} missing or invalid; set RDS_WS_URL to override)"
+    else:
+        try:
+            async with websockets.connect(url, open_timeout=2, ping_interval=None):
+                ok, detail = True, "Studio 2.0 engine listening on " + url
+        except Exception as e:
+            ok, detail = False, f"{type(e).__name__}: {e}"
+    _RDS_CACHE.update(ts=now, ok=ok, detail=detail, url=(url or ""))
+    return ok, detail
+
+
+async def _require_rds() -> Optional[Dict[str, Any]]:
+    ok, detail = await _rds_available()
+    if ok:
+        return None
+    return {
+        "available": False,
+        "subsystem": "retro_diffusion_studio",
+        "error": detail,
+        "hint": "Retro Diffusion Studio 2.0 engine unreachable. Start it headless with rds_start_backend, "
+        "or open Retro Diffusion Studio in Aseprite. Legacy rd_* and ase_* tools remain usable meanwhile.",
+    }
 
 
 async def _rd_available(force: bool = False) -> Tuple[bool, str]:
@@ -4673,9 +6087,10 @@ def ase_status() -> Dict[str, Any]:
 
 @mcp.tool()
 async def px_capabilities() -> Dict[str, Any]:
-    """One-call overview of what this server can currently do: Aseprite
-    (primary subsystem) and Retro Diffusion (conditional) availability, the
-    gating behavior, and how to fetch image content back to the caller."""
+    """One-call overview of what this server can currently do: Aseprite,
+    Retro Diffusion Studio 2.0 (rds_*), legacy Retro Diffusion v15.0.0 (rd_*),
+    and Krita availability, gating behavior, and image-return helpers."""
+    rds_ok, rds_detail = await _rds_available()
     rd_ok, rd_detail = await _rd_available()
     ase_ok, ase_detail = _ase_available()
     kr_ok, kr_detail = _krita_available()
@@ -4683,12 +6098,19 @@ async def px_capabilities() -> Dict[str, Any]:
         "primary_subsystem": "aseprite",
         "krita": {"available": kr_ok, "detail": kr_detail, "url": KRITA_URL},
         "aseprite": {"available": ase_ok, "detail": ase_detail},
+        "retro_diffusion_studio": {
+            "available": rds_ok,
+            "detail": rds_detail,
+            "engine_installed": RDS_ENGINE_EXE.is_file(),
+            "enable_with": "rds_start_backend (headless) or open Retro Diffusion Studio in Aseprite",
+        },
         "retro_diffusion": {
             "available": rd_ok,
             "detail": rd_detail,
             "enable_with": "rd_start_backend (headless) or open the Retro Diffusion dialog in Aseprite",
         },
-        "gating": "rd_* tools return {available:false,...} while the RD backend is down; "
+        "gating": "rds_* tools return {available:false,subsystem:'retro_diffusion_studio',...} while rd-engine is down; "
+        "rd_* tools return {available:false,...} while the legacy v15 backend is down; "
         "file-touching ase_* tools return {available:false,...} while the Aseprite CLI is missing",
         "image_return": "pass return_image=true on generation tools, or call px_view_image / "
         "px_view_images / ase_view_frame to receive MCP image content blocks",
@@ -5313,6 +6735,7 @@ _PARAM_ALIASES: Dict[str, Tuple[str, ...]] = {
 _PATH_PARAMS = frozenset({
     "path", "file_path", "sprite_path", "image_path",
     "out_path", "output_path", "reference_path",
+    "mask_path", "palette_path", "input_image_path",
 })
 
 
@@ -5445,6 +6868,14 @@ _RD_GATED = {
     "rd_rembg", "rd_texture_gen", "rd_palettize", "rd_color_transfer", "rd_kcentroid",
     "rd_palette", "rd_prompt_extract", "rd_translate", "rd_benchmark",
 }
+_RDS_GATED = {
+    "rds_list_models", "rds_preload_models", "rds_unload_models", "rds_cancel",
+    "rds_generate", "rds_edit", "rds_pixelate", "rds_flow64",
+    "rds_remove_bg", "rds_pix_fix", "rds_palettize", "rds_color_transfer",
+    "rds_kcentroid", "rds_rotate",
+    "rds_expand_prompt", "rds_decide_settings",
+    "rds_cloud_catalog", "rds_cloud_generate", "rds_cloud_edit",
+}
 _ASE_GATED = {
     "ase_create_canvas", "ase_sprite_info", "ase_save_as", "ase_draw_pixels",
     "ase_draw_pixels_hex", "ase_get_pixels", "ase_draw_line", "ase_draw_rectangle",
@@ -5527,6 +6958,24 @@ def _install_gates() -> None:
                             return [res, _image_content(p, 512)]
                     return res
                 tool.fn = rd_wrapped
+            elif name in _RDS_GATED:
+                async def rds_wrapped(*args: Any, _orig: Any = orig, _name: str = name, **kwargs: Any) -> Any:
+                    params = _param_names(_orig)
+                    ri = kwargs.pop("return_image", False) if "return_image" in params else False
+                    kwargs = _resolve_aliases(params, kwargs)
+                    bad = _binding_error(_orig, args, kwargs)
+                    if bad is not None:
+                        return dict(bad, tool=_name)
+                    gate = await _require_rds()
+                    if gate is not None:
+                        return gate
+                    res = await _orig(*args, **kwargs)
+                    if ri and isinstance(res, dict):
+                        p = _first_image_path(res)
+                        if p:
+                            return [res, _image_content(p, 512)]
+                    return res
+                tool.fn = rds_wrapped
             elif name in _ASE_GATED:
                 def ase_wrapped(*args: Any, _orig: Any = orig, _name: str = name, **kwargs: Any) -> Any:
                     return _call_guarded(_orig, args, kwargs, _name, gate=_require_ase)
